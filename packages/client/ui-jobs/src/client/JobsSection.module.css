@@ -1,8 +1,3 @@
-/* The panel toggle sizes and places this dot; it names the state for assistive technology. */
-.runningIndicator {
-  background: var(--dsw-alias-state-business-primary);
-}
-
 .visuallyHidden {
   position: absolute;
   width: 1px;

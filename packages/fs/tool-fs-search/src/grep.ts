@@ -20,6 +20,7 @@ import type { GrepMatch } from './search-core.ts'
 import { SearchError, previewLine, retainGrepMatches, runRipgrep, toWorkdirRelative, trySaveFormattedResult } from './search-core.ts'
 import { grepSearchMeta, searchViewFromMeta } from './presentation.ts'
 import { acceptedDirectCallValue } from './direct-call.ts'
+import { createEnvironmentSearch } from './environment.ts'
 
 /**
  * Default cap on flat matches retained inline by one `grep` call (the
@@ -267,25 +268,21 @@ export function presentGrepResult(
 }
 
 /**
- * Register the `grep` tool and its scope-aware system-prompt guidance.
+ * Register the `grep` tool and its system-prompt guidance with the same lifetime.
  *
  * @param ctx - the plugin context; registrations are effects scoped to it, and
  *   execution uses its `subprocess` service.
  * @param caps - the deployment's resolved grep caps (plugin config after defaulting).
  */
 export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
-  ctx.systemPrompt.section({
-    name: 'tool:grep',
-    order: ctx.systemPrompt.getSectionOrder('TOOL_GREP'),
-    text: ({ scope }) => ctx.tools.get('grep', scope) === undefined
-      ? ''
-      : 'Use the grep tool — not shell grep or rg — to search file contents.'
-        + (ctx.tools.get('read', scope) === undefined ? '' : ' Use read on a matched file when you need surrounding context.'),
-    retirement: 'The grep tool is no longer available. Its guidance no longer applies.',
-  })
-
+  const searchEnvironment = createEnvironmentSearch(ctx)
   const tool = defineTool({
     name: 'grep',
+    guidance: {
+      order: 'TOOL_GREP',
+      text: 'Use the grep tool — not shell grep or rg — to search file contents. Use read on a matched file when you need surrounding context.',
+      retirement: 'The grep tool is no longer available. Its guidance no longer applies.',
+    },
     description: 'Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. '
       + `Returns up to ${caps.maxMatches} matches; a larger result reports where the complete match list was saved.`,
     parameters: {
@@ -294,6 +291,7 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
       include: { type: 'string', description: 'One glob filter for which files to search (e.g. "*.ts", "*.{js,jsx}"). Not a list; negation is not supported.' },
     },
     timeoutMs: caps.timeoutMs,
+    environment: 'bound',
     // Matches record no file observation; over-cap spilling runs in model-ordered post-execute.
     isConcurrencySafe: () => true,
     output: {
@@ -325,7 +323,10 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
     },
     async execute(args, exec) {
       const input = parseGrepArgs(args)
-      const run = await runRipgrep(ctx, exec, 'grep', buildGrepCommand(input), caps.rawOutputMaxBytes, caps.graceMs, caps.stderrMaxBytes)
+      const argv = buildGrepCommand(input)
+      const run = exec.environment === undefined
+        ? await runRipgrep(ctx, exec, 'grep', argv, caps.rawOutputMaxBytes, caps.graceMs, caps.stderrMaxBytes)
+        : await searchEnvironment(exec, exec.environment, 'grep', argv, caps.rawOutputMaxBytes)
       if (run.noMatches) return { matches: [] }
 
       const all: GrepMatch[] = []
@@ -346,7 +347,7 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
-    const value = acceptedDirectCallValue(ctx, tool, exec, result, decision) as { matches: GrepMatch[] } | undefined
+    const value = acceptedDirectCallValue(tool, exec, result, decision) as { matches: GrepMatch[] } | undefined
     if (value === undefined) return decision
     const matches = value.matches
     if (matches.length <= caps.maxMatches) return decision

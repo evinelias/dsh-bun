@@ -14,15 +14,16 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
 import type { FileNavigatorInput } from '@deepseek-ai/dsh-client-ui-sidebar-files/client'
-import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
-import type { OwnerOf } from '@deepseek-ai/dsh-client-ui-slots'
+import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit/client'
+import type { OwnerOf } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { TextPreview } from '../src/client/TextPreview.tsx'
 import type { TextPreviewProps } from '../src/client/TextPreview.tsx'
 import { CodeBody } from '../src/client/code/CodeBody.tsx'
 import type { DocumentPreviewDefinition } from '../src/client/document/registry.ts'
 import { TextBody } from '../src/client/text/TextBody.tsx'
+import { scrollToLine } from '../src/client/text/lines.ts'
 import { PLAIN_BODY_ID } from '../src/client/text/index.ts'
-import { documentSlots, ABSOLUTE_PATH, ADDRESS, PATH, SESSION, TAB_ID, failure, harness, page, settle } from './fixtures.client.ts'
+import { documentSlots, ABSOLUTE_PATH, ADDRESS, PATH, ROOT, SESSION, TAB_ID, failure, harness, page, settle } from './fixtures.client.ts'
 
 const LINE_HEIGHT = 20
 
@@ -255,6 +256,51 @@ describe('TextPreview — pages', () => {
     // The header's own handoff seat receives the same file.
     const actions = view.container.querySelector('[data-slot="sidebar.right.tab.document.actions"]')
     expect(actions?.getAttribute('data-slot-path')).toBe(ABSOLUTE_PATH)
+  })
+
+  it('hands a directory to the file browser in its place, and closes this tab', async () => {
+    const h = harness({ 1: failure('workspace-file/not-regular-file', { path: PATH, kind: 'directory' }) })
+    const view = render(<TextPreview {...h.props()} />)
+    await settle()
+    expect(h.tabActions.openTab).toHaveBeenCalledWith('files', { params: { path: PATH }, replaceTab: true })
+    expect(h.tabActions.close).toHaveBeenCalledTimes(1)
+    // The tab shows neither a failure line nor a retry while it hands its place over.
+    expect(view.container.querySelector('[data-textpreview-failed]')).toBeNull()
+  })
+
+  it('keeps the failure line when no file browser is registered to take the directory', async () => {
+    const h = harness({ 1: failure('workspace-file/not-regular-file', { path: PATH, kind: 'directory' }) })
+    h.setFileBrowser(false)
+    const view = render(<TextPreview {...h.props()} />)
+    await settle()
+    expect(h.tabActions.openTab).not.toHaveBeenCalled()
+    expect(h.tabActions.close).not.toHaveBeenCalled()
+    expect(view.container.querySelector('[data-textpreview-failed]')?.getAttribute('data-textpreview-failed'))
+      .toBe('workspace-file/not-regular-file')
+  })
+
+  it('keeps the failure line for a directory the browser\'s tree cannot expand to', async () => {
+    // A link resolving out of the workspace names a folder its tree never lists.
+    const outside = `${ROOT}/work/../../elsewhere`
+    const h = harness(
+      { 1: failure('workspace-file/not-regular-file', { path: outside, kind: 'directory' }) },
+      TAB_ID,
+      `dsh-resource://file/session/${SESSION}${outside}`,
+    )
+    const view = render(<TextPreview {...h.props()} />)
+    await settle()
+    expect(h.tabActions.openTab).not.toHaveBeenCalled()
+    expect(view.container.querySelector('[data-textpreview-failed]')?.getAttribute('data-textpreview-failed'))
+      .toBe('workspace-file/not-regular-file')
+  })
+
+  it('leaves every other kind of non-regular path in the empty state', async () => {
+    const h = harness({ 1: failure('workspace-file/not-regular-file', { path: PATH, kind: 'symlink' }) })
+    const view = render(<TextPreview {...h.props()} />)
+    await settle()
+    expect(h.tabActions.openTab).not.toHaveBeenCalled()
+    expect(view.container.querySelector('[data-textpreview-failed]')?.getAttribute('data-textpreview-failed'))
+      .toBe('workspace-file/not-regular-file')
   })
 
   it('offers neither Retry nor a handoff for a path with nothing to show', async () => {
@@ -679,6 +725,21 @@ describe('TextPreview — navigation and view', () => {
     expect(h.instance.getSnapshot().byTab[TAB_ID]?.revision).toBe(2)
   })
 
+  it('reveals a line of a page in another window, as a script-isolated plugin sees the page', () => {
+    const frame = document.body.appendChild(document.createElement('iframe'))
+    try {
+      const other = frame.contentDocument!
+      const scrollport = other.body.appendChild(other.createElement('div'))
+      const line = scrollport.appendChild(other.createElement('div'))
+      line.setAttribute('data-textpreview-line', '1')
+      expect(line instanceof HTMLElement).toBe(false)
+      expect(scrollToLine(scrollport, 1)).toBe(line)
+      expect(scrollToLine(scrollport, 2)).toBeUndefined()
+    } finally {
+      frame.remove()
+    }
+  })
+
   it('wraps by default and stops when the shared store says so', async () => {
     const h = harness({ 1: page(1, ['a'], true) })
     const view = render(<TextPreview {...h.props()} />)
@@ -861,8 +922,6 @@ describe('TextPreview — workspace navigator Factories', () => {
     return {
       toggle: header?.lastElementChild?.getAttribute('data-navigator-factory'),
       navigator: row?.lastElementChild?.getAttribute('data-navigator-factory'),
-      // The navigator's filled layout hides the body of the row this attribute names.
-      navigatorRow: row?.hasAttribute('data-files-navigator-row'),
     }
   }
 
@@ -878,7 +937,7 @@ describe('TextPreview — workspace navigator Factories', () => {
     ])
     expect(view.container.querySelector('[data-textpreview-state="loading"]')).not.toBeNull()
     expect(seats(view.container)).toEqual({
-      toggle: 'sidebar.files.navigator.toggle', navigator: 'sidebar.files.navigator', navigatorRow: true,
+      toggle: 'sidebar.files.navigator.toggle', navigator: 'sidebar.files.navigator',
     })
     const navigator = view.container.querySelector<HTMLElement>('[data-textpreview-content] > [data-navigator-factory]')!
     const toggle = view.container.querySelector('[data-textpreview-path]')?.parentElement?.lastElementChild
@@ -892,7 +951,7 @@ describe('TextPreview — workspace navigator Factories', () => {
     await settle()
     expect(view.container.querySelector('[data-textpreview-state="text"]')).not.toBeNull()
     expect(seats(view.container)).toEqual({
-      toggle: 'sidebar.files.navigator.toggle', navigator: 'sidebar.files.navigator', navigatorRow: true,
+      toggle: 'sidebar.files.navigator.toggle', navigator: 'sidebar.files.navigator',
     })
     expect(view.container.querySelector('[data-textpreview-content] > [data-navigator-factory]')).toBe(navigator)
     expect(view.container.querySelector('[data-textpreview-path]')?.parentElement?.lastElementChild).toBe(toggle)

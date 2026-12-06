@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
+import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
+import { createDocumentPortal } from '@deepseek-ai/dsh-client-ui-renderer/src/client/document-portal.tsx'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { useState } from 'react'
@@ -12,13 +13,17 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import { SubagentHeaderLineage, type SubagentHeaderLineageProps } from '../src/client/SubagentHeaderLineage.tsx'
 import {
-  SubagentsProgress, SubagentsRunningIndicator, SubagentsSection,
-  type SubagentsProgressProps, type SubagentsRunningIndicatorProps, type SubagentsSectionProps,
+  SubagentsProgress, SubagentsSection,
+  type SubagentsProgressProps, type SubagentsSectionProps,
 } from '../src/client/SubagentsSection.tsx'
 import { SubagentReadOnlyComposer } from '../src/client/SubagentReadOnlyComposer.tsx'
 import { createSubagentsSectionStore } from '../src/client/subagents-store.ts'
 import { en, zh } from '../src/client/locales.ts'
 import type { PanelDetailsProps, PanelFoldProps } from '@deepseek-ai/dsh-client-ui-session-panel/client'
+
+/** The renderer's portal into this test document, as a mounted Slot receives it. */
+const Portal = createDocumentPortal(document)
+
 
 afterEach(() => {
   cleanup()
@@ -112,6 +117,7 @@ function props(
     useResource: unused,
     ...allowAllAccess,
     useContextMenu: contextMenuHook(),
+    ...responsiveHooks({ portal: Portal }), ...themeHooks(),
     useProjection: unused,
     useConversation: unused,
     useInput: unused,
@@ -981,7 +987,7 @@ describe('SubagentsSection', () => {
     expect(screen.getByText('约2年3个月')).toBeTruthy()
     expect(screen.getByText('约1年')).toBeTruthy()
 
-    await vi.advanceTimersByTimeAsync(1_000)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
     expect(screen.getByRole('treeitem', { name: /running.*4\.6K tok · 1分11秒/ })).toBeTruthy()
     expect(screen.getByRole('treeitem', { name: /finished.*已完成.*123 tok · 1小时02分03秒/ })).toBeTruthy()
     expect(screen.getByRole('treeitem', { name: /interrupted.*当前未运行.*123M tok · 6秒/ })).toBeTruthy()
@@ -1476,34 +1482,6 @@ describe('SubagentsSection', () => {
     absent.unmount()
     render(<HeaderCatalog {...props(catalog({ entries: [], state: 'error', error: new RemoteError('gateway/internal', 'read failed', {}) }))} />)
     expect(document.querySelector('[data-subagents-section]')).not.toBeNull()
-  })
-
-  it('shows a named running dot while direct subagents run and the panel does not show them', () => {
-    const indicator = (over: Parameters<typeof catalog>[0], panelShown: boolean, summaries?: Record<SessionId, SessionSummary>) => {
-      const input = props(catalog(over), {}, summaries)
-      const dotProps = { ...input, sessionId: PARENT, panelShown } as SubagentsRunningIndicatorProps
-      return render(<SubagentsRunningIndicator {...dotProps} />)
-    }
-    const external = 'external' as SessionId
-    const running = {
-      entries: [
-        { id: CHILD, mode: 'continuable', label: 'worker', activity: 'running' },
-        { id: external, mode: 'external', label: 'external', activity: 'running' },
-      ],
-    } satisfies Parameters<typeof catalog>[0]
-    const summaries = { [CHILD]: { ...summary(CHILD, 1), running: true }, [external]: { ...summary(external, 1), running: true } }
-    const shown = indicator(running, false, summaries)
-    // External tasks never count as running.
-    expect(shown.container.querySelector('[data-subagents-running]')?.textContent).toBe(zh['indicator.running'].replace('{count}', '1'))
-    shown.unmount()
-    expect(indicator(running, true, summaries).container.innerHTML).toBe('')
-    cleanup()
-    const idle = { entries: [{ id: CHILD, mode: 'continuable', label: 'worker', activity: 'inactive' }] } satisfies Parameters<typeof catalog>[0]
-    expect(indicator(idle, false).container.innerHTML).toBe('')
-    cleanup()
-    const noCatalog = props(undefined)
-    const absent = { ...noCatalog, sessionId: PARENT, panelShown: false } as SubagentsRunningIndicatorProps
-    expect(render(<SubagentsRunningIndicator {...absent} />).container.innerHTML).toBe('')
   })
 
   it('shows direct-member progress beside the section title and omits zero counts', () => {

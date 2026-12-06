@@ -24,7 +24,7 @@ export function desktopWebsiteInstallerUrl(target: DesktopAutoUpdateTarget): str
 /** Public updater URL and object prefixes for one release target. */
 export interface DesktopAutoUpdateConfig {
   readonly environment: DesktopAutoUpdateEnvironment
-  readonly channel: 'nightly' | 'stable'
+  readonly channel: 'nightly' | 'stable' | 'develop'
   readonly target: DesktopAutoUpdateTarget
   readonly origin: string
   readonly publicUrl: string
@@ -75,7 +75,7 @@ export function desktopBuildRecordFilename(target: DesktopAutoUpdateTarget): str
 export function desktopUpdateMetadataFilename(
   version: string,
   platform: NodeJS.Platform,
-  channel?: 'nightly' | 'stable',
+  channel?: 'nightly' | 'stable' | 'develop',
 ): string
 
 /**
@@ -107,11 +107,11 @@ export function resolveDesktopUploadConfig(
 ): DesktopUploadConfig
 
 /**
- * Resolve the packaged update channel, defaulting omitted local settings to nightly.
+ * Resolve the packaged update channel, defaulting omitted local settings to stable.
  * @param env Packaging settings.
  * @returns Validated channel.
  */
-export function resolveDesktopUpdateChannel(env: NodeJS.ProcessEnv): 'nightly' | 'stable'
+export function resolveDesktopUpdateChannel(env: NodeJS.ProcessEnv): 'nightly' | 'stable' | 'develop'
 
 /**
  * Read a required nonempty deployment setting.

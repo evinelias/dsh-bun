@@ -1,20 +1,24 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, cleanup, createEvent, fireEvent, render, screen } from '@testing-library/react'
 import { useRef, type ReactNode } from 'react'
-import { useModalLayer } from '@deepseek-ai/dsh-client-ui-primitives'
-import { bindSnapshotSelector, contextMenuHook, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
-import type { FactoryComponentPropsOf } from '@deepseek-ai/dsh-client-ui-slots'
+import { useModalLayer } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { SlotTestRuntime, bindSnapshotSelector, contextMenuHook, makeTranslate, responsiveHooks } from '@deepseek-ai/dsh-client-test-runtime'
+import type { FactoryComponentPropsOf } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { EnvironmentSection } from '../src/client/EnvironmentSection.tsx'
 import { PanelDetails } from '../src/client/PanelDetails.tsx'
 import { PanelFold } from '../src/client/PanelFold.tsx'
 import { ProjectRow } from '../src/client/ProjectRow.tsx'
 import { SessionPanel } from '../src/client/SessionPanel.tsx'
+import panelStyles from '../src/client/SessionPanel.module.css'
 import { SessionPanelToggle } from '../src/client/SessionPanelToggle.tsx'
 import type {
-  EnvironmentSectionProps, PanelDetailsProps, ProjectRowProps, SessionPanelDockable, SessionPanelProbes, SessionPanelProps,
-  SessionPanelSectionEntry, SessionPanelSectionOwnerProps, SessionPanelToggleProps, SessionPanelVisibility,
+  EnvironmentSectionProps, PanelDetailsProps, ProjectRowProps, SessionIsland, SessionIslandPart, SessionPanelDockable,
+  SessionPanelProbes, SessionPanelProps, SessionPanelSectionEntry, SessionPanelSectionOwnerProps, SessionPanelToggleProps,
+  SessionPanelVisibility,
 } from '../src/client/slots.ts'
 import { SessionPanelState } from '../src/client/visibility.ts'
 import { en, zh } from '../src/client/locales.ts'
@@ -53,22 +57,152 @@ function tooltipAfterHover(anchor: Element): { readonly early: boolean; readonly
 }
 
 describe('SessionPanelToggle', () => {
-  function toggleProps(dockable: boolean | undefined, visibility: SessionPanelVisibility, toggle = vi.fn()) {
-    const renderSlot = vi.fn(() => <span>需要处理</span>)
-    const entries: SessionPanelDockable = new Map(dockable === undefined ? [] : [[SID, dockable]])
-    const props = {
-      sessionId: SID, useDockable: selectorOf(entries), useVisibility: selectorOf(visibility), toggle, renderSlot, t,
-    } as SessionPanelToggleProps
-    return { props, toggle, renderSlot }
+  /** One source's island part. */
+  function work(id: string, title: string, count?: number): SessionIslandPart {
+    return { id, title, count }
   }
 
-  it('names the panel together with its indicators and reports the docked panel as expanded', () => {
-    const { props, renderSlot } = toggleProps(true, DOCKED)
+  function toggleProps(
+    dockable: boolean | undefined, visibility: SessionPanelVisibility, toggle = vi.fn(), parts: readonly SessionIslandPart[] = [],
+  ) {
+    const entries: SessionPanelDockable = new Map(dockable === undefined ? [] : [[SID, dockable]])
+    const island: SessionIsland = new Map(parts.length === 0 ? [] : [[SID, parts]])
+    const watchIsland = vi.fn(() => () => {})
+    const renderSlot = vi.fn<SessionPanelToggleProps['renderSlot']>((slot, _owner, options) => (
+      slot === 'conversation.session.panel.activity.icon' && options?.entryKey !== undefined
+        ? <svg data-glyph={options.entryKey} />
+        : null
+    ))
+    const props = {
+      ...responsiveHooks({ matches: () => false }),
+      sessionId: SID, renderSlot, useDockable: selectorOf(entries), useVisibility: selectorOf(visibility),
+      useIsland: selectorOf(island), watchIsland, toggle, t,
+    } as SessionPanelToggleProps
+    return { props, toggle, watchIsland, renderSlot }
+  }
+
+  /** Whether an element is on show: a collapsed stretch of the button takes no width. */
+  function shown(element: Element): boolean {
+    return element.closest('[data-collapsed]') === null
+  }
+
+  /** The source glyphs the button shows, in order. */
+  function glyphs(button: HTMLElement): (string | null)[] {
+    return [...button.querySelectorAll('[data-glyph]')].filter(shown).map(glyph => glyph.getAttribute('data-glyph'))
+  }
+
+  /** Whether the button shows the panel's own glyph. */
+  function panelGlyph(button: HTMLElement): boolean {
+    return shown(button.querySelector('svg:not([data-glyph])')!)
+  }
+
+  /** Whether the glow circles the button's border. */
+  function glowing(button: HTMLElement): boolean {
+    return button.hasAttribute('data-running')
+  }
+
+  it('shows each source with ongoing work as its icon and count, in order, while the panel is hidden', () => {
+    const { props } = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('subagents', '子智能体', 3), work('jobs', '后台任务', 2)])
     render(<SessionPanelToggle {...props} />)
-    const button = screen.getByRole('button', { name: '会话面板 需要处理' })
+    const button = screen.getByRole('button', { name: '会话面板 子智能体 3，后台任务 2' })
+    expect(glyphs(button)).toEqual(['subagents', 'jobs'])
+    expect(panelGlyph(button)).toBe(false)
+    expect(shown(screen.getByText('3'))).toBe(true)
+    expect(shown(screen.getByText('2'))).toBe(true)
+    // Two parts leave no room for titles; the accessible name alone carries them.
+    expect(shown(screen.getByText('子智能体'))).toBe(false)
+    expect(shown(screen.getByText('后台任务'))).toBe(false)
+    expect(glowing(button)).toBe(true)
+  })
+
+  it('shows the title of a source whose work runs alone and collapses a source with nothing ongoing', () => {
+    const { props } = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('subagents', '子智能体', 3), work('jobs', '后台任务', 0)])
+    render(<SessionPanelToggle {...props} />)
+    const button = screen.getByRole('button', { name: '会话面板 子智能体 3' })
+    expect(glyphs(button)).toEqual(['subagents'])
+    expect(shown(screen.getByText('子智能体'))).toBe(true)
+    expect(shown(screen.getByText('后台任务'))).toBe(false)
+  })
+
+  it('keeps the title of a collapsed part open unless another source has ongoing work, so the part opens and leaves in one piece', () => {
+    /** Whether the title's own stretch is open inside its part. */
+    const titleOpen = (title: string): boolean => !screen.getByText(title).parentElement!.hasAttribute('data-collapsed')
+    const idle = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('subagents', '子智能体', 0), work('jobs', '后台任务', 0)])
+    const view = render(<SessionPanelToggle {...idle.props} />)
+    expect([titleOpen('子智能体'), titleOpen('后台任务')]).toEqual([true, true])
+    const solo = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('subagents', '子智能体', 3), work('jobs', '后台任务', 0)])
+    view.rerender(<SessionPanelToggle {...solo.props} />)
+    // The part that would join another one opens without its title.
+    expect([titleOpen('子智能体'), titleOpen('后台任务')]).toEqual([true, false])
+  })
+
+  it('shows a source that reports no number as its icon and title, or its icon beside another part', () => {
+    const solo = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('shell', '终端'), work('jobs', '后台任务', 0)])
+    const view = render(<SessionPanelToggle {...solo.props} />)
+    const button = screen.getByRole('button', { name: '会话面板 终端' })
+    expect(glyphs(button)).toEqual(['shell'])
+    // The accessible name carries the same text in an element of its own.
+    const title = screen.getAllByText('终端').find(element => element.id === '')!
+    expect(shown(title)).toBe(true)
+    // The empty count box stays, so a number that arrives later widens the part.
+    const box = button.querySelector('[style*="--digits"]') as HTMLElement
+    expect([box.textContent, box.style.getPropertyValue('--digits')]).toEqual(['', '0'])
+    expect(glowing(button)).toBe(true)
+    const pair = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('shell', '终端'), work('jobs', '后台任务', 2)])
+    view.rerender(<SessionPanelToggle {...pair.props} />)
+    expect(screen.getByRole('button', { name: '会话面板 终端，后台任务 2' })).toBe(button)
+    expect(glyphs(button)).toEqual(['shell', 'jobs'])
+    expect(shown(title)).toBe(false)
+    // When either source stops, its count box stays empty instead of flashing a 0 while the part collapses.
+    const ended = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('shell', '终端', 0), work('jobs', '后台任务', 0)])
+    view.rerender(<SessionPanelToggle {...ended.props} />)
+    expect(glyphs(button)).toEqual([])
+    const boxes = [...button.querySelectorAll<HTMLElement>('[style*="--digits"]')]
+    expect(boxes.map(el => [el.textContent, el.style.getPropertyValue('--digits')])).toEqual([['', '0'], ['', '0']])
+  })
+
+  it('replaces a changed count, so its emphasis replays, and sizes the count by its digits', () => {
+    const first = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('subagents', '子智能体', 9)])
+    const view = render(<SessionPanelToggle {...first.props} />)
+    const nine = screen.getByText('9')
+    expect(nine.parentElement?.style.getPropertyValue('--digits')).toBe('1')
+    view.rerender(<SessionPanelToggle {...first.props} />)
+    expect(screen.getByText('9')).toBe(nine)
+    const second = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('subagents', '子智能体', 10)])
+    view.rerender(<SessionPanelToggle {...second.props} />)
+    const ten = screen.getByText('10')
+    expect(nine.isConnected).toBe(false)
+    // The box that holds the count stays, so its width moves between the two sizes.
+    expect(ten.parentElement?.style.getPropertyValue('--digits')).toBe('2')
+  })
+
+  it('keeps its glyph under the glow while the panel shows the work itself', () => {
+    const { props } = toggleProps(true, DOCKED, vi.fn(), [work('subagents', '子智能体', 3)])
+    render(<SessionPanelToggle {...props} />)
+    const button = screen.getByRole('button', { name: '会话面板' })
+    expect(glyphs(button)).toEqual([])
+    expect(panelGlyph(button)).toBe(true)
+    expect(glowing(button)).toBe(true)
+  })
+
+  it('holds the Session\'s activities while mounted and releases them on unmount', () => {
+    const { props, watchIsland } = toggleProps(true, DOCKED)
+    const release = vi.fn()
+    watchIsland.mockReturnValueOnce(release)
+    const view = render(<SessionPanelToggle {...props} />)
+    expect(watchIsland).toHaveBeenCalledWith(SID)
+    view.unmount()
+    expect(release).toHaveBeenCalledOnce()
+  })
+  it('names the panel and reports the docked panel as expanded', () => {
+    const { props } = toggleProps(true, DOCKED)
+    render(<SessionPanelToggle {...props} />)
+    const button = screen.getByRole('button', { name: '会话面板' })
+    // Nothing runs, so no glow circles the border.
+    expect(panelGlyph(button)).toBe(true)
+    expect(glowing(button)).toBe(false)
     expect(button.getAttribute('aria-expanded')).toBe('true')
     expect(button.getAttribute('aria-controls')).toBe(`dsh-session-panel-${SID}`)
-    expect(renderSlot).toHaveBeenCalledWith('conversation.session.panel.indicator', { panelShown: true })
   })
 
   it('flips docking with room to dock and opens the overlay without it', () => {
@@ -92,12 +226,6 @@ describe('SessionPanelToggle', () => {
     expect(screen.getByRole('button').getAttribute('aria-expanded')).toBe('true')
   })
 
-  it('tells its indicators whether the panel shows', () => {
-    const { props, renderSlot } = toggleProps(false, DOCKED)
-    render(<SessionPanelToggle {...props} />)
-    expect(renderSlot).toHaveBeenCalledWith('conversation.session.panel.indicator', { panelShown: false })
-  })
-
   it('shows its tooltip after 500ms of hover', () => {
     const { props } = toggleProps(true, DOCKED)
     render(<SessionPanelToggle {...props} />)
@@ -115,6 +243,17 @@ describe('SessionPanelToggle', () => {
     fireEvent.focus(button)
     expect(screen.getByRole('tooltip', { hidden: true }).textContent).toBe('切换到「对话」视图后可显示会话面板')
   })
+
+  it('keeps only its glyph under the glow while unavailable and work runs', () => {
+    const { props } = toggleProps(undefined, { pinned: false, overlay: null }, vi.fn(), [work('subagents', '子智能体', 3)])
+    render(<SessionPanelToggle {...props} />)
+    const button = screen.getByRole('button', { name: '会话面板' })
+    expect(button.getAttribute('aria-disabled')).toBe('true')
+    expect(button.getAttribute('aria-expanded')).toBe('false')
+    expect(panelGlyph(button)).toBe(true)
+    expect(glyphs(button)).toEqual([])
+    expect(glowing(button)).toBe(true)
+  })
 })
 
 describe('SessionPanel', () => {
@@ -125,7 +264,12 @@ describe('SessionPanel', () => {
 
   /** Ids of the probes the rendered panels created, so a later props object answers for the mounted panel. */
   const probeIds = new Set<string>()
-  afterEach(() => { probeIds.clear() })
+  /** Whether the page asks for reduced motion; each test starts with it asked. */
+  let reducedMotion = true
+  afterEach(() => {
+    probeIds.clear()
+    reducedMotion = true
+  })
 
   /** Panel props whose dock probes all have, or all lack, room to dock. */
   function panelProps(dockable: boolean, visibility: SessionPanelVisibility, closeOverlay = vi.fn()) {
@@ -144,6 +288,7 @@ describe('SessionPanel', () => {
       return attached
     })
     const props = {
+      ...responsiveHooks({ matches: query => reducedMotion && query === '(prefers-reduced-motion: reduce)' }),
       sessionId: SID,
       useVisibility: selectorOf(visibility),
       useSections: selectorOf(SECTIONS),
@@ -170,7 +315,8 @@ describe('SessionPanel', () => {
     expect(next.createProbeRef).not.toHaveBeenCalled()
     expect(attached).toHaveBeenCalledTimes(1)
     view.unmount()
-    expect(attached.mock.calls.at(-1)).toEqual([null])
+    // React 19's development build detaches a callback ref with extra undefined arguments after null.
+    expect(attached.mock.calls.at(-1)?.[0]).toBeNull()
   })
 
   it('renders again only when its dock probe flips', () => {
@@ -394,7 +540,7 @@ describe('SessionPanel', () => {
       for (const type of ['animationend', 'webkitAnimationEnd']) fireEvent(element, new Event(type, { bubbles: true }))
     }
     /** The page does not ask for reduced motion. */
-    const allowMotion = (): void => { vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false }))) }
+    const allowMotion = (): void => { reducedMotion = false }
 
     it('plays the entrance when a press shows the panel, marks the probe meanwhile, and ends both with the animation', () => {
       allowMotion()
@@ -535,6 +681,64 @@ describe('SessionPanel', () => {
       fireEvent.dragStart(headOf('environment'), { dataTransfer })
       expect(dataTransfer.setData).not.toHaveBeenCalled()
       expect(marks()).toEqual(NONE)
+    })
+
+    it.each([
+      { rows: 'absent', movable: false, shown: ['text'] },
+      { rows: 'empty', movable: false, shown: ['text'] },
+      { rows: 'folder', movable: false, shown: ['environment', 'text'] },
+      { rows: 'folder', movable: true, shown: ['environment', 'text', 'zero', 'element'] },
+      { rows: 'text fallback', movable: false, shown: ['environment', 'text'] },
+    ])('shows titles and starts drags only for populated sections (rows: $rows, reorder: $movable)', async ({ rows: content, movable, shown: ids }) => {
+      const sheet = document.createElement('style')
+      // Vitest supplies the CSS Module class names but does not install their stylesheet in jsdom.
+      sheet.textContent = readFileSync(resolve(import.meta.dirname, '../src/client/SessionPanel.module.css'), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '').replaceAll(':global(', ':is(').replace(/'[^']*'|"[^"]*"|\.([a-zA-Z][\w-]*)/g, (token, local: string | undefined) =>
+          local === undefined ? token : `.${panelStyles[local]}`)
+      document.head.append(sheet)
+      onTestFinished(() => { sheet.remove() })
+      const runtime = await SlotTestRuntime.create()
+      onTestFinished(() => runtime.dispose())
+      await runtime.declare({ 'conversation.chat.aside': { kind: 'single', scope: 'session' } })
+      await runtime.sessions.add({ id: SID })
+      const session = runtime.sessions.retain(SID)
+      onTestFinished(() => { cleanup(); session.release() })
+      await session.ready
+      const body = 'conversation.session.panel.section'
+      const actions = 'conversation.session.panel.section.actions'
+      const rows = 'conversation.session.panel.environment.row'
+      const sections = ['environment', 'missing', 'jobs', 'text', 'zero', 'element'].map(id => ({ id, label: id }))
+      const { props } = panelProps(true, DOCKED)
+      runtime.slots.register({ name: 'conversation.chat.aside', children: {
+        [body]: { kind: 'list', scope: 'session' }, [actions]: { kind: 'keyed', scope: 'session' },
+      } }, ({ renderSlot }) => <SessionPanel {...props} useSections={selectorOf(sections)} renderSlot={renderSlot} />)
+      const environment = { name: body, id: 'environment', children: { [rows]: { kind: 'list', scope: 'session' } } } as const
+      if (content === 'text fallback') {
+        runtime.slots.register(environment, ({ renderSlot, presentation, dismissOverlay }) =>
+          renderSlot(rows, { presentation, dismissOverlay }, { fallback: 'No configured rows' }))
+      } else {
+        runtime.slots.register(environment, EnvironmentSection)
+      }
+      if (content === 'empty' || content === 'folder') {
+        runtime.slots.register({ name: rows, id: 'a' }, () => null)
+        runtime.slots.register({ name: rows, id: 'b' }, () => null)
+      }
+      if (content === 'folder') runtime.slots.register({ name: rows, id: 'folder' }, () => <span />)
+      runtime.slots.register({ name: body, id: 'jobs' }, () => null)
+      runtime.slots.register({ name: actions, key: 'jobs' }, () => <b>Count</b>)
+      runtime.slots.register({ name: body, id: 'text' }, () => 'Text only')
+      if (movable) {
+        runtime.slots.register({ name: body, id: 'zero' }, () => 0)
+        runtime.slots.register({ name: body, id: 'element' }, () => <span />)
+      }
+      runtime.renderSlot('conversation.chat.aside', {}, { session })
+      const shown = screen.getAllByRole('region')
+      expect(shown.map(region => region.dataset.sessionPanelSection)).toEqual(ids)
+      const start = createEvent.dragStart(headOf('text'))
+      Object.defineProperty(start, 'dataTransfer', { value: transfer() })
+      fireEvent(headOf('text'), start)
+      expect(start.defaultPrevented).toBe(!movable)
+      fireEvent.dragEnd(headOf('text'))
     })
 
     it('starts no drag while only one shown section can move, since it could land nowhere else', () => {

@@ -129,15 +129,6 @@ export type ChangesPanelState = Pick<ForgePanelState, 'checkout' | 'repository' 
 }
 
 /**
- * Whether a change request needs the user, the condition its card draws as `blocked`.
- * @param entry - bound change request.
- * @returns whether the header marks it.
- */
-export function needsAttention(entry: ForgePanelChangeRequest): boolean {
-  return toneOf(entry.snapshot) === 'blocked'
-}
-
-/**
  * Pick the cards a Session's panel opens before the user expands or collapses
  * one: the card of the only bound change request, whatever its state; none
  * while the Session binds several.
@@ -180,4 +171,24 @@ export function checkDuration(check: ChangeRequestCheck): number | undefined {
   if (check.startedAt === null || check.completedAt === null) return undefined
   const elapsed = Date.parse(check.completedAt) - Date.parse(check.startedAt)
   return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined
+}
+
+/** What stands between an open change request and its merge, in the order a reader resolves them. */
+const BLOCKERS: readonly { readonly key: ForgePanelKey; readonly applies: (snapshot: ChangeRequestSnapshot) => boolean }[] = [
+  { key: 'change.blocked.conflict', applies: snapshot => snapshot.mergeability === 'conflicting' },
+  { key: 'change.blocked.changesRequested', applies: snapshot => snapshot.reviewDecision === 'changes-requested' },
+  { key: 'change.blocked.reviewRequired', applies: snapshot => snapshot.reviewDecision === 'review-required' },
+  { key: 'change.blocked.checksFailed', applies: snapshot => snapshot.checksRollup === 'failure' },
+  { key: 'change.blocked.checksPending', applies: snapshot => snapshot.checksRollup === 'pending' },
+]
+
+/**
+ * Name why the code host would not merge an open change request now, from what its snapshot reports.
+ * @param snapshot - the change request's latest snapshot.
+ * @returns the dictionary key of each reason the snapshot shows, or of the general one when it shows none, as for a
+ * user without the right to merge.
+ */
+export function mergeBlockers(snapshot: ChangeRequestSnapshot): readonly ForgePanelKey[] {
+  const found = BLOCKERS.filter(blocker => blocker.applies(snapshot)).map(blocker => blocker.key)
+  return found.length > 0 ? found : ['change.blocked.other']
 }

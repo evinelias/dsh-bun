@@ -40,10 +40,10 @@ describe('cua-mcp bundle', () => {
   it('composes the standalone profile from one insert without model adapters, prompt tools, or telemetry', () => {
     expect(patches.map(patch => Object.keys(patch))).toEqual([['insert']])
     expect(inserted.map(entry => entry.id)).toEqual([
-      'session', 'session-persistence-jsonl', 'session-projection', 'attachment-local', 'working-directory',
+      'session', 'session-persistence-jsonl', 'session-data-persisted', 'session-projection', 'attachment-local', 'working-directory',
       'storage', 'storage-json', 'storage-domain',
       'subprocess', 'sandbox', 'sandbox-policy', 'approval', 'fs-sandbox',
-      'tools', 'tool-executor-native', 'system-prompt', 'user-questions', 'llm', 'agent', 'agent-loop',
+      'tools', 'tool-registry-native', 'system-prompt', 'user-questions', 'llm', 'agent', 'agent-loop',
       'cua-mcp-presets', 'cua-mcp-preset', 'cua-mcp-computer-use', 'cua-mcp-provider', 'cua-mcp-provider-windows', 'cua-mcp',
     ])
     // The llm hub carries no adapter row, so no model request can leave this profile.
