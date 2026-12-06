@@ -2,14 +2,17 @@
 
 import { useCallback, useRef, type ReactNode } from 'react'
 import {
-  Button, HoverCardGroup, IconWarningTriangleOutlineRegular, MarqueeText, useHoverMarquee,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+  HoverCardGroup, IconWarningTriangleOutlineRegular, MarqueeText, useHoverMarquee,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   HostObservable, InjectFace, PropsLocale, PropsRenderFactories, PropsRenderSlots, PropsRuntime, PropsStore,
-} from '@deepseek-ai/dsh-client-ui-slots'
+} from '@deepseek-ai/dsh-client-ui-slots/client'
+import { CopyCommandButton } from './CopyCommandButton.tsx'
 import type { ForgeReadiness, MergeRequest } from '@deepseek-ai/dsh-experimental-forge/types'
 import type { PanelDetailsProps } from '@deepseek-ai/dsh-client-ui-session-panel/client'
-import type { ForgePanelState } from '../types.ts'
+// Type-only: the `useMediaQuery` standard prop merge.
+import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
+import type { ForgePanelChangeRequest, ForgePanelState } from '../types.ts'
 import { ChangeRequestCard, type ChangeRequestActions } from './ChangeRequestCard.tsx'
 import type { createChangeRequestsSectionStore } from './change-requests-store.ts'
 import type { NS } from './locales.ts'
@@ -37,6 +40,8 @@ export interface ChangeRequestsSectionInjected {
   readonly markReady: (entry: ChangeRequestEntry) => Promise<void>
   /** Merge a change request as `request` describes; settles once the outcome is reported. */
   readonly merge: (entry: ChangeRequestEntry, request: MergeRequest) => Promise<void>
+  /** Turn a change request's automatic merge on or off; settles once the outcome is reported. */
+  readonly autoMerge: NonNullable<ChangeRequestActions['autoMerge']>
   /** Read the complete checks of an opened change request. */
   readonly readChecks: NonNullable<ChangeRequestActions['readChecks']>
   /** Rerun the failed checks or one check; settles once the outcome is reported. */
@@ -115,9 +120,7 @@ function SignInRow({ need, copyText, t }: {
   let trailing: ReactNode
   if (command !== undefined) {
     trailing = (
-      <Button size="sm" variant="outline" aria-label={t('signin.copy')} onClick={() => { copyText(command) }}>
-        {t('signin.copyShort')}
-      </Button>
+      <CopyCommandButton command={command} copyText={copyText} label={t('signin.copyShort')} ariaLabel={t('signin.copy')} />
     )
   }
   else if (readiness.message !== null && readiness.message !== '') {
@@ -144,6 +147,33 @@ function SignInRow({ need, copyText, t }: {
   )
 }
 
+/** One change request card, whose toggle records the reader's choice in the section's store. */
+function CardRow({ entry, expanded, now, actions, locale, coarsePointer, store, t }: {
+  readonly entry: ForgePanelChangeRequest
+  readonly expanded: boolean
+  readonly now: number
+  readonly actions: ChangeRequestActions
+  readonly locale: string
+  readonly coarsePointer: boolean
+  readonly store: ChangeRequestsSectionProps['actions']
+  readonly t: Translate
+}) {
+  const url = entry.url
+  const onToggle = useCallback((): void => { store.toggled(url, !expanded) }, [expanded, store, url])
+  return (
+    <ChangeRequestCard
+      entry={entry}
+      expanded={expanded}
+      onToggle={onToggle}
+      now={now}
+      actions={actions}
+      locale={locale}
+      coarsePointer={coarsePointer}
+      t={t}
+    />
+  )
+}
+
 /**
  * Render the Session's change request cards. The section shows while the
  * Session binds a change request or the repository's host needs sign-in, which
@@ -154,16 +184,17 @@ function SignInRow({ need, copyText, t }: {
  * expands or collapses keeps that choice in the Session's store, across
  * updates and while the panel is hidden. Viewing changes closes the panel's
  * overlay.
- * @param props - panel snapshot hooks, card actions, panel owner values, the store, and copy.
+ * @param props - panel snapshot hooks, card actions, panel owner values, the media query hook, the store, and copy.
  * @returns the cards, or null with neither bound change requests nor a sign-in to complete.
  */
 export function ChangeRequestsSection({
-  usePanel, useLocale, dismissOverlay, refresh, remove, markReady, merge, readChecks,
+  usePanel, useLocale, dismissOverlay, refresh, remove, markReady, merge, autoMerge, readChecks,
   rerunChecks, requestReviews, reviewerCandidates, updateBranch, openLink, copyText, viewChanges, useStore, actions: store, renderSlot,
-  renderFactorySlot, t,
+  renderFactorySlot, useMediaQuery, t,
 }: ChangeRequestsSectionProps): ReactNode {
   const snapshot = usePanel(current => current)
   const locale = useLocale(value => value)
+  const coarsePointer = useMediaQuery('(pointer: coarse)')
   const chosen = useStore(current => current.expanded)
   const unfolded = useStore(current => current.unfolded)
   const renderDetails = useCallback(
@@ -174,7 +205,7 @@ export function ChangeRequestsSection({
   const signIn = signInNeedOf(state)
   if (signIn === null && state.changeRequests.length === 0) return null
   const actions: ChangeRequestActions = {
-    openLink, copyLink: copyText, retry: () => { void refresh() }, remove, markReady, merge, readChecks,
+    openLink, copyLink: copyText, retry: () => { void refresh() }, remove, markReady, merge, autoMerge, readChecks,
     rerunChecks, requestReviews, reviewerCandidates, updateBranch,
     viewChanges: (entry) => {
       viewChanges(entry)
@@ -185,7 +216,6 @@ export function ChangeRequestsSection({
   }
   const defaults = defaultExpanded(state.changeRequests)
   const expanded = (url: string): boolean => chosen[url] ?? defaults.has(url)
-  const toggle = (url: string): void => { store.toggled(url, !expanded(url)) }
   const now = Date.now()
   const foldable = state.changeRequests.length > FOLD_LIMIT
   const shown = foldable && !unfolded ? state.changeRequests.slice(0, FOLD_LIMIT) : state.changeRequests
@@ -198,14 +228,15 @@ export function ChangeRequestsSection({
         <HoverCardGroup>
           <ul className={css.list}>
             {shown.map(entry => (
-              <ChangeRequestCard
+              <CardRow
                 key={entry.url}
                 entry={entry}
                 expanded={expanded(entry.url)}
-                onToggle={() => { toggle(entry.url) }}
                 now={now}
                 actions={actions}
                 locale={locale}
+                coarsePointer={coarsePointer}
+                store={store}
                 t={t}
               />
             ))}

@@ -2,18 +2,23 @@
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type {
   InjectFace, PropsLocale, PropsRenderFactories, PropsRenderSlots, PropsRuntime,
-} from '@deepseek-ai/dsh-client-ui-slots'
+} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { NS } from './locales.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
+    /**
+     * Decorative 16px glyph for one `sessionActivities` source in the Session
+     * island, keyed by the source's `id`.
+     */
+    'conversation.session.panel.activity.icon': { kind: 'keyed'; scope: 'session'; inline: true }
     /**
      * Sections of the Session panel. `id` addresses the section, `order` sorts
      * the sections ascending until the reader drags them into another order,
@@ -33,20 +38,6 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      * read, not a control to press.
      */
     'conversation.session.panel.section.actions': { kind: 'keyed'; scope: 'session' }
-    /**
-     * Marks over the panel toggle, such as an attention dot. Each occupant is
-     * one element: the toggle sizes it to a 6px dot at the glyph's corner, and
-     * the occupant sets its `background` and includes text that names it for
-     * assistive technology, which becomes part of the toggle's name. Occupants
-     * overlap, and a higher `order` paints above a lower one. An occupant that
-     * only repeats what the panel shows renders nothing while `panelShown`.
-     */
-    'conversation.session.panel.indicator': {
-      kind: 'list'
-      scope: 'session'
-      inline: true
-      owner: SessionPanelIndicatorOwnerProps
-    }
     /** Rows of the built-in Environment section in ascending `order`; they receive the section's owner values. */
     'conversation.session.panel.environment.row': { kind: 'list'; scope: 'session'; owner: SessionPanelSectionOwnerProps }
   }
@@ -105,6 +96,29 @@ export interface PanelFoldProps {
   readonly onToggle: () => void
 }
 
+/** One part of the Session island: what one activity source has ongoing in a Session. */
+export interface SessionIslandPart {
+  /** Id of the activity source, which also keys its icon in `conversation.session.panel.activity.icon`. */
+  readonly id: string
+  /** Name of the work in the active locale, such as "Subagents". */
+  readonly title: string
+  /**
+   * How many activities are ongoing, which the toggle shows after the title.
+   * Zero means none is, and the toggle shows no part. Absent while work of a
+   * source that reports no number is ongoing; the part then shows the icon and
+   * title alone.
+   */
+  readonly count?: number | undefined
+}
+
+/**
+ * The Session island by Session: one part per registered activity source, also
+ * while the source has nothing ongoing. Parts of sources that report a Session
+ * panel section's work come in the reader's section order, then the others in
+ * registration order. A Session whose toggle is not mounted has no entry.
+ */
+export type SessionIsland = ReadonlyMap<SessionId, readonly SessionIslandPart[]>
+
 /** How the panel currently shows. */
 export type SessionPanelPresentation =
   /** Beside the transcript in the Chat View's end gutter, which the transcript moves aside to leave where it is narrower. */
@@ -118,12 +132,6 @@ export interface SessionPanelSectionOwnerProps {
   readonly presentation: SessionPanelPresentation
   /** Close the overlay, for example after a row opened another surface; no effect while docked. */
   readonly dismissOverlay: () => void
-}
-
-/** Values every toggle indicator receives from the toggle. */
-export interface SessionPanelIndicatorOwnerProps {
-  /** Whether the panel shows, docked or as an overlay. */
-  readonly panelShown: boolean
 }
 
 /** One section the panel draws, projected from the section list's registrations. */
@@ -158,11 +166,20 @@ export type SessionPanelProbes = ReadonlyMap<string, boolean>
 
 /** Business face of the header toggle. */
 export interface SessionPanelToggleInjected {
-  /** Shared visibility and each Session's room to dock; the renderer binds them as `useVisibility` and `useDockable`. */
+  /** Shared visibility, the room to dock, and ongoing work; bound as `useVisibility`, `useDockable`, and `useIsland`. */
   readonly hooks: {
     readonly visibility: ObservableSnapshot<SessionPanelVisibility>
     readonly dockable: ObservableSnapshot<SessionPanelDockable>
+    readonly island: ObservableSnapshot<SessionIsland>
   }
+  /**
+   * Hold the Session's activities live while its toggle is mounted. Holds are
+   * counted, so several mounted toggles of one Session share one report per
+   * activity source.
+   * @param sessionId - Session whose toggle shows the island.
+   * @returns the release for this hold.
+   */
+  readonly watchIsland: (sessionId: SessionId) => () => void
   /**
    * Show or hide the panel. With room to dock this flips the docking
    * preference and closes any overlay; otherwise it opens or closes the
@@ -218,7 +235,7 @@ export interface ProjectRowInjected {
 /** Full props of the header toggle. */
 export type SessionPanelToggleProps =
   PropsRuntime<'conversation.session.header.utilities'>
-  & PropsRenderSlots<'conversation.session.panel.indicator'>
+  & PropsRenderSlots<'conversation.session.panel.activity.icon'>
   & InjectFace<SessionPanelToggleInjected>
   & PropsLocale<typeof NS>
 

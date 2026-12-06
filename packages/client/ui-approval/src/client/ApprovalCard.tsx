@@ -1,7 +1,7 @@
 /** Shared approval presentation; each caller retains its decision policy and answer channel. */
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { FactoryComponentPropsOf } from '@deepseek-ai/dsh-client-ui-slots'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { FactoryComponentPropsOf } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from './contract/slots.ts'
 import css from './ApprovalPanel.module.css'
 import { ApprovalWarning } from './ApprovalWarning.tsx'
@@ -18,6 +18,7 @@ export function ApprovalCard(props: FactoryComponentPropsOf<'conversation.approv
 function ApprovalFlow(props: FactoryComponentPropsOf<'conversation.approval.card'>) {
   const { requestKey, title, description, subject, warning, allowLabel, canAnswer, onAllow, onReject, onAlways, t } = props
   const detail = props.callId === undefined ? null : props.renderSlot('conversation.approval.detail', { callId: props.callId })
+  const Portal = props.useDocumentPortal()
   const [answered, setAnswered] = useState(false)
   const waiting = useRef(false)
   const active = useRef(true)
@@ -27,7 +28,7 @@ function ApprovalFlow(props: FactoryComponentPropsOf<'conversation.approval.card
     active.current = true
     return () => { active.current = false }
   }, [])
-  const answer = (send: () => Promise<void>): void => {
+  const answer = useCallback((send: () => Promise<void>): void => {
     if (waiting.current || !canAnswer()) return
     waiting.current = true
     setAnswered(true)
@@ -36,7 +37,7 @@ function ApprovalFlow(props: FactoryComponentPropsOf<'conversation.approval.card
       waiting.current = false
       setAnswered(false)
     })
-  }
+  }, [canAnswer])
   const keydown = (event: KeyboardEvent<HTMLDivElement>): void => {
     const element = event.target as Element
     if (event.defaultPrevented || !event.currentTarget.contains(document.activeElement)
@@ -50,6 +51,13 @@ function ApprovalFlow(props: FactoryComponentPropsOf<'conversation.approval.card
     if (event.repeat || composing.current || compositionEnded.current || event.nativeEvent.isComposing || event.keyCode === 229) return
     answer(event.key === 'Enter' ? onAllow : onReject)
   }
+  const answerReject = useCallback(() => { answer(onReject) }, [answer, onReject])
+  const answerAllow = useCallback(() => { answer(onAllow) }, [answer, onAllow])
+  const answerAlways = useCallback((): void => {
+    /* v8 ignore next -- the always button renders only when the caller supplies the always decision */
+    if (onAlways === undefined) return
+    answer(onAlways)
+  }, [answer, onAlways])
   return (
     <div className={css.root} data-approval-key={requestKey} aria-busy={answered}
       onKeyDown={keydown}
@@ -71,19 +79,19 @@ function ApprovalFlow(props: FactoryComponentPropsOf<'conversation.approval.card
           </div>}
           <div className={css.heading}>
             <div className={css.headline}>{title}</div>
-            {warning !== undefined && <ApprovalWarning warning={warning} />}
+            {warning !== undefined && <ApprovalWarning warning={warning} Portal={Portal} />}
           </div>
           {description !== undefined && <p className={css.description}>{description}</p>}
           {detail !== null && <div className={css.command}>{detail}</div>}
         </div>
         <div className={css.actionRow}>
-          <Button variant="outline" className={css.reject} disabled={answered} onClick={() => { answer(onReject) }}>
+          <Button variant="outline" className={css.reject} disabled={answered} onClick={answerReject}>
             {t('reject')}
           </Button>
-          <Button variant={onAlways === undefined ? 'primary' : 'outline'} disabled={answered} onClick={() => { answer(onAllow) }}>
+          <Button variant={onAlways === undefined ? 'primary' : 'outline'} disabled={answered} onClick={answerAllow}>
             {allowLabel ?? t('allowOnce')}
           </Button>
-          {onAlways !== undefined && <Button variant="primary" disabled={answered} onClick={() => { answer(onAlways) }}>
+          {onAlways !== undefined && <Button variant="primary" disabled={answered} onClick={answerAlways}>
             {t('allowAlways')}
           </Button>}
         </div>

@@ -1,21 +1,22 @@
 /**
  * One file of the changes view: a sticky header with the path, badges, line
- * counts, and file actions, then its hunks unified or side by side with the
+ * counts, the writes of a local scope, the viewed mark, and file actions, then its hunks unified or side by side with the
  * unchanged lines between them collapsed into rows that expand them. A section
  * draws and highlights its lines once it comes within reach of the scrollport;
  * it redraws only when its own props change.
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import clsx from 'clsx'
 import { flushSync } from 'react-dom'
 import {
-  FileTypeIcon, IconChevronDownOutlineRegular, IconChevronsUpDownOutlineRegular, IconChevronUpOutlineRegular, IconEllipsisOutlineRegular,
-  IconPlusOutlineRegular,
+  FileTypeIcon, IconCheckCircleOutlineRegular, IconChevronDownOutlineRegular, IconChevronsUpDownOutlineRegular, IconChevronUpOutlineRegular,
+  IconEllipsisOutlineRegular, IconPlusOutlineRegular,
   Tag, Tooltip,
   languageForPath, Menu, MenuItemButton, useCodeHighlighter, type CodeHighlighter, type HighlightSpan,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { restorable } from '../restore.ts'
 import type { ForgeDiffFile } from '../types.ts'
 import {
   drawnLines, EXPAND_STEP, hidesLine, segmentsOf, splitRows,
@@ -29,6 +30,8 @@ import type { FileReviewState } from './review-queue.ts'
 import { ReviewComposer, type ReviewActions } from './ReviewComposer.tsx'
 import reviewCss from './ReviewComposer.module.css'
 import { FileLabel } from './FileLabel.tsx'
+import { FileMarkGlyph } from './glyphs.tsx'
+import type { LocalWriteKind } from './local-writes.ts'
 import type { ForgePanelKey, NS } from './locales.ts'
 import type { ViewedState } from './viewed-files.ts'
 import type { SectionReach } from './section-reach.ts'
@@ -44,6 +47,10 @@ export interface DiffFileAction {
   readonly label: ForgePanelKey
   /** Runs the action. */
   readonly run: () => void
+  /** Whether the row starts a new group of the menu. */
+  readonly separated?: boolean | undefined
+  /** Whether the row cannot be activated now. */
+  readonly disabled?: boolean | undefined
 }
 
 /** New side of a file: its lines once read, `loading` while a read runs, or undefined before any. */
@@ -64,6 +71,8 @@ export interface DiffFileHandlers {
   readonly readContext: (file: ForgeDiffFile) => void
   /** Mark a file viewed, which also collapses it, or clear the mark. */
   readonly view: (file: ForgeDiffFile, viewed: boolean) => void
+  /** Stage or unstage the file, or ask to restore it. */
+  readonly write: (file: ForgeDiffFile, kind: LocalWriteKind) => void
   /** Rows of a file's menu, read whenever the menu draws. */
   readonly actions: (file: ForgeDiffFile) => readonly DiffFileAction[]
   /** Receive a file's section element, which scrolling to the file targets, or null once it unmounts. */
@@ -104,6 +113,8 @@ export interface DiffFileProps {
   readonly wrap: boolean
   /** Badge text after the path, or empty for none. */
   readonly badge: string
+  /** The letter a narrow view draws in place of the badge text, or empty without a badge. */
+  readonly badgeLetter: string
   /** Hover text of the path: both paths of a renamed file, else the path. */
   readonly tooltip: string
   /** Whether the reader marked this change viewed, or marked an earlier change of the file. */
@@ -112,6 +123,13 @@ export interface DiffFileProps {
   readonly viewedNote: string
   /** Whether the mark cannot change now, while its write is in flight or the host's marks could not be read. */
   readonly viewedDisabled: boolean
+  /**
+   * The local scope whose writes the header offers: staging and restoring for `unstaged`, unstaging for `staged`;
+   * undefined offers none.
+   */
+  readonly writes?: 'unstaged' | 'staged' | undefined
+  /** Whether the header's writes wait for a write in flight or a reread of the scope. */
+  readonly writing?: boolean | undefined
   /** Review threads of the file from the code host, or undefined while none are read; the view keeps their identity. */
   readonly threads?: FileThreads | undefined
   /** Whether the section draws its lines at once, as the target of a thread jump, whose card must exist to be centered. */
@@ -128,20 +146,45 @@ export interface DiffFileProps {
   readonly t: Translate
 }
 
+/** The line counts {@link Counts} draws for one file. */
+type CountedFile = Pick<ForgeDiffFile, 'additions' | 'deletions' | 'binary'>
+
+const addedCount = (file: CountedFile): string => `+${file.additions.toLocaleString('en-US')}`
+const deletedCount = (file: CountedFile): string => `−${file.deletions.toLocaleString('en-US')}`
+
+/** The width {@link Counts} reads from the nearest ancestor that sets it, in `ch` of the counts' monospace font. */
+export type CountsColumn = CSSProperties & { '--forge-deleted-width': string }
+
 /**
- * Render added and deleted line counts, or the binary label for binary content.
+ * Size the deleted count of a list of files to the list's widest `−N`. The counts end at a row's trailing edge, so
+ * with one width for the deleted count every row under the element that takes the style also ends its added count on
+ * one edge.
+ * @param files - every file the list can show.
+ * @returns the style for the list's container.
+ */
+export function countsColumn(files: readonly CountedFile[]): CountsColumn {
+  let deleted = 0
+  for (const file of files) {
+    if (!file.binary) deleted = Math.max(deleted, deletedCount(file).length)
+  }
+  return { '--forge-deleted-width': `${deleted}ch` }
+}
+
+/**
+ * Render added and deleted line counts, or the binary label for binary content. Under a container styled with
+ * {@link countsColumn}, the deleted count fills that width from the trailing edge.
  * @param props - the counts and copy.
  * @returns the counts.
  */
 export function Counts({ file, t }: {
-  readonly file: Pick<ForgeDiffFile, 'additions' | 'deletions' | 'binary'>
+  readonly file: CountedFile
   readonly t: Translate
 }): ReactNode {
   if (file.binary) return <span>{t('diff.binaryLabel')}</span>
   return (
     <span className={css.counts}>
-      <span className={css.added}>{`+${file.additions.toLocaleString('en-US')}`}</span>
-      <span className={css.deleted}>{`−${file.deletions.toLocaleString('en-US')}`}</span>
+      <span className={css.added}>{addedCount(file)}</span>
+      <span className={css.deleted}>{deletedCount(file)}</span>
     </span>
   )
 }
@@ -266,6 +309,21 @@ function pairKind(pair: SplitRow): 'context' | 'change' {
   return pair.left !== null && pair.left.kind === 'context' ? 'context' : 'change'
 }
 
+/** An open comment editor for one range, which closes itself out of the ranges being written. */
+function RangeEditor({ item, actions, visible, setEditors, t }: {
+  readonly item: ReviewSelection
+  readonly actions: ReviewActions
+  readonly visible: boolean
+  readonly setEditors: Dispatch<SetStateAction<readonly ReviewSelection[]>>
+  readonly t: Translate
+}) {
+  const comment = item.comment
+  const close = useCallback((): void => {
+    setEditors(list => list.filter(open => !sameRange(open.comment, comment)))
+  }, [comment, setEditors])
+  return <ReviewComposer selection={item} visible={visible} actions={actions} close={close} t={t} />
+}
+
 /** The hunks of one file with their collapsed and expanded unchanged lines. */
 function Lines({ file, text, open, handlers, split, wrap, review, visible, comments, threads, folded, annotations, t }: Pick<DiffFileProps,
   'file' | 'text' | 'open' | 'handlers' | 'split' | 'wrap' | 'review' | 'visible' | 'threads' | 'folded' | 't'> & LinesNotes): ReactNode {
@@ -329,7 +387,7 @@ function Lines({ file, text, open, handlers, split, wrap, review, visible, comme
     if (nativeSide === null) return
     const copy = (event: ClipboardEvent): void => {
       if (root.current === null || event.clipboardData === null
-        || (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]') !== null)) return
+        || (event.target as Partial<Element>).closest?.('input, textarea, [contenteditable="true"]') != null) return
       const selected = readCodeSelection(root.current, nativeSide)
       if (selected === undefined) return
       event.preventDefault()
@@ -520,8 +578,7 @@ function Lines({ file, text, open, handlers, split, wrap, review, visible, comme
     return nodes
   }
   const editorOf = (item: ReviewSelection, actions: ReviewActions): ReactNode =>
-    <ReviewComposer key={`comment-${rangeKey(item)}`} selection={item} visible={visible} actions={actions}
-      close={() => { setEditors(list => list.filter(open => !sameRange(open.comment, item.comment))) }} t={t} />
+    <RangeEditor key={`comment-${rangeKey(item)}`} item={item} actions={actions} visible={visible} setEditors={setEditors} t={t} />
   // Side by side, a row's comments sit in a row of two cells under its columns, each continuing its line's background.
   const notes = (key: string, pair: SplitRow): void => {
     const left = commentsAt('L', pair.left?.no ?? null)
@@ -630,8 +687,8 @@ function Lines({ file, text, open, handlers, split, wrap, review, visible, comme
     data-review={review === undefined ? undefined : ''}
     data-native-side={nativeSide ?? undefined}
     onPointerDownCapture={(event) => {
-      if (event.button !== 0 || !(event.target instanceof Node)) return
-      const side = codeSideAt(event.currentTarget, event.target)
+      if (event.button !== 0) return
+      const side = codeSideAt(event.currentTarget, event.target as Node)
       if (side === undefined) return
       if (!event.shiftKey || nativeSide !== side) window.getSelection()?.removeAllRanges()
       dragging.current = 'text'
@@ -696,6 +753,27 @@ function Body(props: DiffFileProps): ReactNode {
   </>
 }
 
+/** One row of a file's menu: it closes the menu, then runs the action. */
+function FileMenuAction({ action, close, t }: {
+  readonly action: DiffFileAction
+  readonly close: () => void
+  readonly t: Translate
+}) {
+  const run = useCallback((): void => {
+    close()
+    action.run()
+  }, [action, close])
+  return (
+    <MenuItemButton
+      separatorBefore={action.separated === true}
+      disabled={action.disabled === true}
+      onSelect={run}
+    >
+      {t(action.label)}
+    </MenuItemButton>
+  )
+}
+
 /** File actions live only while their owning tab is visible. */
 function FileMenu({ name, file, handlers, t }: {
   readonly name: string
@@ -704,6 +782,7 @@ function FileMenu({ name, file, handlers, t }: {
   readonly t: Translate
 }): ReactNode {
   const [menuOpen, setMenuOpen] = useState(false)
+  const close = useCallback((): void => { setMenuOpen(false) }, [])
   return (
     <Menu
       open={menuOpen}
@@ -711,7 +790,7 @@ function FileMenu({ name, file, handlers, t }: {
       align="end"
       dense
       autoFocus
-      onClose={() => { setMenuOpen(false) }}
+      onClose={close}
       anchor={(
         <button
           type="button"
@@ -726,18 +805,35 @@ function FileMenu({ name, file, handlers, t }: {
       )}
     >
       {handlers.actions(file).map(action => (
-        <MenuItemButton
-          key={action.label}
-          onSelect={() => {
-            setMenuOpen(false)
-            action.run()
-          }}
-        >
-          {t(action.label)}
-        </MenuItemButton>
+        <FileMenuAction key={action.label} action={action} close={close} t={t} />
       ))}
       {menuOpen && <div className={css.menuPlugins}>{handlers.fileMenu(file, () => { setMenuOpen(false) })}</div>}
     </Menu>
+  )
+}
+
+const WRITE_COPY: Record<LocalWriteKind, { readonly tip: ForgePanelKey; readonly name: ForgePanelKey }> = {
+  stage: { tip: 'diff.stageFile', name: 'diff.stageFileAria' },
+  unstage: { tip: 'diff.unstageFile', name: 'diff.unstageFileAria' },
+  restore: { tip: 'diff.restoreFile', name: 'diff.restoreFileAria' },
+}
+
+/** One write of a file as an icon button, named by its tooltip. */
+function WriteTool({ kind, name, file, disabled, handlers, t }: {
+  readonly kind: LocalWriteKind
+  readonly name: string
+  readonly file: ForgeDiffFile
+  readonly disabled: boolean
+  readonly handlers: DiffFileHandlers
+  readonly t: Translate
+}): ReactNode {
+  return (
+    <Tooltip label={t(WRITE_COPY[kind].tip)} side="bottom" portal delayMs={500}>
+      <button type="button" className={css.tool} aria-label={t(WRITE_COPY[kind].name, { name })} disabled={disabled} data-forge-write={kind}
+        onClick={() => { handlers.write(file, kind) }}>
+        {kind === 'stage' ? <IconPlusOutlineRegular /> : <FileMarkGlyph mark={kind} />}
+      </button>
+    </Tooltip>
   )
 }
 
@@ -748,7 +844,10 @@ function FileMenu({ name, file, handlers, t }: {
  * @returns the file section.
  */
 function DiffFileSection(props: DiffFileProps): ReactNode {
-  const { file, expanded, large, revealed, badge, tooltip, viewed, viewedNote, viewedDisabled, threads, handlers, t } = props
+  const {
+    file, expanded, large, revealed, badge, badgeLetter, tooltip, viewed, viewedNote, viewedDisabled, writes, writing = false,
+    threads, handlers, t,
+  } = props
   const name = file.path.slice(file.path.lastIndexOf('/') + 1)
   const element = useRef<HTMLElement | null>(null)
   const [reached, setReached] = useState(false)
@@ -768,7 +867,7 @@ function DiffFileSection(props: DiffFileProps): ReactNode {
   return (
     <section ref={sectionRef} className={css.file} data-forge-diff-file={file.path} data-expanded={expanded ? '' : undefined}
       data-viewed={viewed}>
-      <div className={css.fileHeader}>
+      <div className={css.fileHeader} data-forge-file-writes={writes}>
         <button
           type="button"
           className={css.fileToggle}
@@ -796,13 +895,32 @@ function DiffFileSection(props: DiffFileProps): ReactNode {
             </Tooltip>
           )}
           <span className={css.fileSpacer} data-forge-path-spacer="" />
-          {badge !== '' && <span className={css.badge}>{badge}</span>}
+          {badge !== '' && (
+            // The tooltip repeats the badge's words where they are cut: past half the title, or to their letter in a narrow view.
+            <Tooltip label={badge} side="bottom" portal delayMs={500} openOnClick onlyWhenClipped>
+              <span className={css.badge} data-forge-file-badge="">
+                <span className={css.badgeText}>{badge}</span>
+                <span className={css.badgeLetter} aria-hidden="true">{badgeLetter}</span>
+              </span>
+            </Tooltip>
+          )}
         </span>
         {!file.binary && <Counts file={file} t={t} />}
+        {writes !== undefined && (
+          <span className={css.fileActions} data-forge-file-actions="">
+            {writes === 'unstaged' && restorable(file) && (
+              <WriteTool kind="restore" name={name} file={file} disabled={writing} handlers={handlers} t={t} />
+            )}
+            <WriteTool kind={writes === 'unstaged' ? 'stage' : 'unstage'} name={name} file={file} disabled={writing} handlers={handlers} t={t} />
+          </span>
+        )}
         <Tooltip label={viewedNote} side="bottom" align="end" portal delayMs={500}>
-          <label className={css.viewed} data-disabled={viewedDisabled ? '' : undefined}>
+          <label className={css.viewed} data-checked={viewed === 'viewed' ? '' : undefined} data-disabled={viewedDisabled ? '' : undefined}>
             <input type="checkbox" checked={viewed === 'viewed'} aria-label={t('viewed.aria', { name })} disabled={viewedDisabled}
               onChange={(event) => { handlers.view(file, event.target.checked) }} />
+            <span className={css.viewedMark} aria-hidden="true">
+              {viewed === 'viewed' ? <IconCheckCircleOutlineRegular /> : <FileMarkGlyph mark="unviewed" />}
+            </span>
             <span className={css.viewedLabel} aria-hidden="true">{t('viewed.label')}</span>
           </label>
         </Tooltip>
